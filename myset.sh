@@ -404,125 +404,152 @@ read -p "请输入你的选择: " choice
 case $choice in
   1)
     clear
-    # 函数: 获取IPv4和IPv6地址
-    ip_address
-
-    if [ "$(uname -m)" == "x86_64" ]; then
-      cpu_info=$(cat /proc/cpuinfo | grep 'model name' | uniq | sed -e 's/model name[[:space:]]*: //')
-    else
-      cpu_info=$(lscpu | grep 'BIOS Model name' | awk -F': ' '{print $2}' | sed 's/^[ \t]*//')
+    cpu_arch=$(uname -m 2>/dev/null)
+    cpu_info=$(LC_ALL=C lscpu 2>/dev/null | awk '
+        /^Model name:[[:space:]]*[^[:space:]]/ {sub(/^[^:]+:[[:space:]]*/, ""); print; found = 1; exit}
+        /^BIOS Model name:[[:space:]]*[^[:space:]]/ {sub(/^[^:]+:[[:space:]]*/, ""); bios = $0}
+        END {if (!found && bios != "") print bios}
+    ')
+    if [ -z "$cpu_info" ]; then
+        cpu_info=$(awk -F ': *' '
+            /^(model name|Hardware|Processor)[[:space:]]*:/ && $2 ~ /[^[:space:]]/ {print $2; exit}
+        ' /proc/cpuinfo 2>/dev/null)
     fi
+    cpu_cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)
+    cpu_usage_percent=$(
+        {
+            read -r cpu_sample < /proc/stat && printf '%s\n' "$cpu_sample"
+            sleep 0.25
+            read -r cpu_sample < /proc/stat && printf '%s\n' "$cpu_sample"
+        } 2>/dev/null | LC_ALL=C awk '$1 == "cpu" && NF >= 5 {
+            total = 0
+            for (i = 2; i <= 9 && i <= NF; i++) total += $i
+            idle = $5 + $6
+            if (++samples == 2 && total > previous && idle >= previous_idle && idle - previous_idle <= total - previous)
+                printf "%.2f%%", 100 * (1 - (idle - previous_idle) / (total - previous))
+            previous = total
+            previous_idle = idle
+        }'
+    )
 
-    if [ -f /etc/alpine-release ]; then
-        # Alpine Linux 使用以下命令获取 CPU 使用率
-        cpu_usage_percent=$(top -bn1 | grep '^CPU' | awk '{print " "$4}' | cut -c 1-2)
-    else
-        # 其他系统使用以下命令获取 CPU 使用率
-        cpu_usage_percent=$(top -bn1 | grep "Cpu(s)" | awk '{print " "$2}')
-    fi
-
-
-    cpu_cores=$(nproc)
-
-    mem_info=$(free -b | awk 'NR==2{printf "%.2f/%.2f MB (%.2f%%)", $3/1024/1024, $2/1024/1024, $3*100/$2}')
-
-    disk_info=$(df -h | awk '$NF=="/"{printf "%s/%s (%s)", $3, $2, $5}')
-
-    ipinfo_json=$(curl -fsS --max-time 8 https://ipinfo.io/json 2>/dev/null)
-    country=$(printf '%s' "$ipinfo_json" | awk -F'"' '/"country"/{print $4; exit}')
-    city=$(printf '%s' "$ipinfo_json" | awk -F'"' '/"city"/{print $4; exit}')
-    isp_info=$(printf '%s' "$ipinfo_json" | awk -F'"' '/"org"/{print $4; exit}')
-
-    cpu_arch=$(uname -m)
-
-    hostname=$(hostname)
-
-    kernel_version=$(uname -r)
-
-    congestion_algorithm=$(sysctl -n net.ipv4.tcp_congestion_control)
-    queue_algorithm=$(sysctl -n net.core.default_qdisc)
-
-    # 尝试使用 lsb_release 获取系统信息
-    os_info=$(lsb_release -ds 2>/dev/null)
-
-    # 如果 lsb_release 命令失败，则尝试其他方法
-    if [ -z "$os_info" ]; then
-      # 检查常见的发行文件
-      if [ -f "/etc/os-release" ]; then
-        os_info=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2; exit}' /etc/os-release)
-      elif [ -f "/etc/debian_version" ]; then
-        os_info="Debian $(cat /etc/debian_version)"
-      elif [ -f "/etc/redhat-release" ]; then
-        os_info=$(cat /etc/redhat-release)
-      else
-        os_info="Unknown"
-      fi
-    fi
-
-    output=$(awk 'BEGIN { rx_total = 0; tx_total = 0 }
-        NR > 2 { rx_total += $2; tx_total += $10 }
+    mem_info=$(LC_ALL=C awk '
+        $1 == "MemTotal:" {total = $2}
+        $1 == "MemAvailable:" {available = $2; found = 1}
+        $1 == "MemFree:" {free = $2}
+        $1 == "Buffers:" {buffers = $2}
+        $1 == "Cached:" {cached = $2}
+        $1 == "SReclaimable:" {reclaimable = $2}
+        $1 == "Shmem:" {shared = $2}
         END {
-            rx_units = "Bytes";
-            tx_units = "Bytes";
-            if (rx_total > 1024) { rx_total /= 1024; rx_units = "KB"; }
-            if (rx_total > 1024) { rx_total /= 1024; rx_units = "MB"; }
-            if (rx_total > 1024) { rx_total /= 1024; rx_units = "GB"; }
+            if (total <= 0) exit
+            if (!found) available = free + buffers + cached + reclaimable - shared
+            if (available < 0) available = 0
+            if (available > total) available = total
+            used = total - available
+            printf "%.2f/%.2f MB (%.2f%%)", used / 1024, total / 1024, 100 * used / total
+        }
+    ' /proc/meminfo 2>/dev/null)
+    swap_info=$(LC_ALL=C awk '
+        $1 == "SwapTotal:" {total = $2; found = 1}
+        $1 == "SwapFree:" {free = $2; found_free = 1}
+        END {
+            if (!found || (total > 0 && !found_free)) exit
+            used = (total > free ? total - free : 0)
+            printf "%.2fMB/%.2fMB (%.2f%%)", used / 1024, total / 1024, (total > 0 ? 100 * used / total : 0)
+        }
+    ' /proc/meminfo 2>/dev/null)
+    disk_info=$(LC_ALL=C df -Ph / 2>/dev/null | awk '$NF == "/" && NF >= 6 {printf "%s/%s (%s)", $3, $2, $5}')
+    host_name=$(hostname 2>/dev/null)
+    kernel_version=$(uname -r 2>/dev/null)
+    congestion_algorithm=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    queue_algorithm=$(sysctl -n net.core.default_qdisc 2>/dev/null)
 
-            if (tx_total > 1024) { tx_total /= 1024; tx_units = "KB"; }
-            if (tx_total > 1024) { tx_total /= 1024; tx_units = "MB"; }
-            if (tx_total > 1024) { tx_total /= 1024; tx_units = "GB"; }
-
-            printf("总接收: %.2f %s\n总发送: %.2f %s\n", rx_total, rx_units, tx_total, tx_units);
-        }' /proc/net/dev)
-
-
-    current_time=$(date "+%Y-%m-%d %H:%M")
-
-
-    swap_used=$(free -m | awk 'NR==3{print $3}')
-    swap_total=$(free -m | awk 'NR==3{print $2}')
-
-    if [ "$swap_total" -eq 0 ]; then
-        swap_percentage=0
-    else
-        swap_percentage=$((swap_used * 100 / swap_total))
+    os_info=$(lsb_release -ds 2>/dev/null)
+    if [ -z "$os_info" ]; then
+        os_info=$(awk '/^PRETTY_NAME=/{sub(/^PRETTY_NAME=/, ""); sub(/^"/, ""); sub(/"$/, ""); print; exit}' /etc/os-release 2>/dev/null)
+    fi
+    if [ -z "$os_info" ] && [ -r /etc/debian_version ]; then
+        os_info="Debian $(cat /etc/debian_version)"
+    elif [ -z "$os_info" ] && [ -r /etc/redhat-release ]; then
+        os_info=$(cat /etc/redhat-release)
     fi
 
-    swap_info="${swap_used}MB/${swap_total}MB (${swap_percentage}%)"
+    output=$(LC_ALL=C awk -F ':' '
+        NR > 2 && NF == 2 {
+            sub(/^[[:space:]]+/, "", $2)
+            if (split($2, counters, /[[:space:]]+/) >= 9) {
+                rx += counters[1]; tx += counters[9]; found = 1
+            }
+        }
+        function human(bytes, unit) {
+            split("Bytes KB MB GB TB", units, " ")
+            for (unit = 1; bytes >= 1024 && unit < 5; unit++) bytes /= 1024
+            return sprintf("%.2f %s", bytes, units[unit])
+        }
+        END {if (found) printf "总接收: %s\n总发送: %s", human(rx), human(tx)}
+    ' /proc/net/dev 2>/dev/null)
+    current_time=$(date "+%Y-%m-%d %H:%M" 2>/dev/null)
+    runtime=$(awk '$1 ~ /^[0-9]+([.][0-9]+)?$/ {
+        days = int($1 / 86400); hours = int($1 % 86400 / 3600)
+        if (days > 0) printf "%d天 ", days
+        if (hours > 0) printf "%d时 ", hours
+        printf "%d分", int($1 % 3600 / 60)
+    }' /proc/uptime 2>/dev/null)
 
-    runtime=$(cat /proc/uptime | awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}')
-
-    echo ""
     echo "系统信息查询"
     echo "------------------------"
-    echo "主机名: $hostname"
-    echo "运营商: $isp_info"
+    echo "主机名: ${host_name:-未检测到}"
+    echo "系统版本: ${os_info:-未检测到}"
+    echo "Linux版本: ${kernel_version:-未检测到}"
     echo "------------------------"
-    echo "系统版本: $os_info"
-    echo "Linux版本: $kernel_version"
+    echo "CPU架构: ${cpu_arch:-未检测到}"
+    echo "CPU型号: ${cpu_info:-未检测到}"
+    echo "CPU核心数: ${cpu_cores:-未检测到}"
     echo "------------------------"
-    echo "CPU架构: $cpu_arch"
-    echo "CPU型号: $cpu_info"
-    echo "CPU核心数: $cpu_cores"
+    echo "CPU占用: ${cpu_usage_percent:-未检测到}"
+    echo "物理内存: ${mem_info:-未检测到}"
+    echo "虚拟内存: ${swap_info:-未检测到}"
+    echo "硬盘占用: ${disk_info:-未检测到}"
     echo "------------------------"
-    echo "CPU占用: $cpu_usage_percent%"
-    echo "物理内存: $mem_info"
-    echo "虚拟内存: $swap_info"
-    echo "硬盘占用: $disk_info"
+    printf '%s\n' "${output:-网络流量: 未检测到}"
+    echo "网络拥堵算法: ${congestion_algorithm:-未检测到} ${queue_algorithm:-(队列算法未检测到)}"
+    echo "系统时间: ${current_time:-未检测到}"
+    echo "系统运行时长: ${runtime:-未检测到}"
     echo "------------------------"
-    echo "$output"
-    echo "------------------------"
-    echo "网络拥堵算法: $congestion_algorithm $queue_algorithm"
-    echo "------------------------"
-    echo "公网IPv4地址: $ipv4_address"
-    echo "公网IPv6地址: $ipv6_address"
-    echo "------------------------"
-    echo "地理位置: $country $city"
-    echo "系统时间: $current_time"
-    echo "------------------------"
-    echo "系统运行时长: $runtime"
-    echo
+    echo "正在查询公网信息…"
 
+    # 同时发出请求，先显示本机信息。
+    exec {ipv4_fd}< <(ip=$(curl -4fsS --max-time 4 https://ipv4.ip.sb 2>/dev/null) && printf '%s\n' "$ip")
+    exec {ipv6_fd}< <(ip=$(curl -6fsS --max-time 4 https://ipv6.ip.sb 2>/dev/null) && printf '%s\n' "$ip")
+    exec {geo_fd}< <(geo=$(curl -fsS --max-time 4 https://ipinfo.io/json 2>/dev/null) && printf '%s' "$geo")
+    IFS= read -r ipv4_address <&"$ipv4_fd" || ipv4_address=""
+    IFS= read -r ipv6_address <&"$ipv6_fd" || ipv6_address=""
+    ipinfo_json=$(cat <&"$geo_fd")
+    exec {ipv4_fd}<&- {ipv6_fd}<&- {geo_fd}<&-
+    [[ "$ipv4_address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || ipv4_address=""
+    [[ "$ipv6_address" =~ ^[0-9a-fA-F:]+$ && "$ipv6_address" == *:* ]] || ipv6_address=""
+
+    country="" city="" isp_info=""
+    if [ -n "$ipinfo_json" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            parsed_geo=$(jq -r '[.country, .city, .org][] | if type == "string" then gsub("[[:cntrl:]]"; " ") else "" end' <<< "$ipinfo_json" 2>/dev/null) || parsed_geo=""
+        elif command -v python3 >/dev/null 2>&1; then
+            parsed_geo=$(python3 -c 'import json, sys
+obj = json.load(sys.stdin)
+for key in ("country", "city", "org"):
+    value = obj.get(key)
+    print("".join(c if c.isprintable() else " " for c in value) if isinstance(value, str) else "")' <<< "$ipinfo_json" 2>/dev/null)
+        else
+            parsed_geo=""
+        fi
+        { IFS= read -r country; IFS= read -r city; IFS= read -r isp_info; } <<< "$parsed_geo"
+    fi
+    location="${country}${city:+${country:+ }$city}"
+    echo "公网IPv4地址: ${ipv4_address:-未检测到}"
+    echo "公网IPv6地址: ${ipv6_address:-未检测到}"
+    echo "运营商: ${isp_info:-未检测到}"
+    echo "地理位置: ${location:-未检测到}"
+    pause_after_action
     ;;
 
   2)
