@@ -1680,6 +1680,13 @@ for key in ("country", "city", "org"):
                   echo "sshd 配置校验失败，已恢复备份: $ssh_backup"
                   continue
               fi
+              # 重启 SSH 前先放行新端口，避免被现有防火墙拦截导致无法连接
+              if command -v iptables >/dev/null 2>&1; then
+                  iptables -C INPUT -p tcp --dport "$new_port" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$new_port" -j ACCEPT
+              fi
+              if command -v ip6tables >/dev/null 2>&1; then
+                  ip6tables -C INPUT -p tcp --dport "$new_port" -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p tcp --dport "$new_port" -j ACCEPT 2>/dev/null || true
+              fi
               if command -v systemctl >/dev/null 2>&1; then
                   if ! systemctl restart ssh 2>/dev/null && ! systemctl restart sshd 2>/dev/null; then
                       cp -a "$ssh_backup" "$ssh_config"
